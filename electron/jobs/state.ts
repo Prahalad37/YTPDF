@@ -3,7 +3,7 @@ import type { JobState } from './types.js'
 const TERMINAL_STATES: ReadonlySet<JobState> = new Set(['done', 'failed', 'fallback_required', 'cancelled'])
 
 const TRANSITIONS: Record<JobState, ReadonlySet<JobState>> = {
-  queued: new Set(['probing', 'paused', 'cancelled']),
+  queued: new Set(['probing', 'paused', 'cancelled', 'failed']),
   probing: new Set(['downloading', 'extracting', 'fallback_required', 'failed', 'paused', 'cancelled']),
   downloading: new Set(['extracting', 'fallback_required', 'failed', 'paused', 'cancelled']),
   extracting: new Set(['filtering', 'fallback_required', 'failed', 'paused', 'cancelled']),

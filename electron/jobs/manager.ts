@@ -11,7 +11,7 @@ import {
   type ExtractionPreset,
 } from './extractionPresets.js'
 import { JobStore } from './store.js'
-import { assertTransition, isTerminalState } from './state.js'
+import { assertTransition, canTransition, isTerminalState } from './state.js'
 import type {
   AnalyzeLocalRequest,
   AnalyzeLocalResponse,
@@ -156,6 +156,7 @@ export class PipelineManager {
   private readonly store: JobStore
   private readonly running = new Map<string, RunningJob>()
   private readonly localPipelineRetried = new Set<string>()
+  private readonly jobWriteChain = new Map<string, Promise<void>>()
   private progressBroadcaster?: (payload: ProgressBroadcastPayload) => void
   private lastBroadcastAt = new Map<string, number>()
 
@@ -186,14 +187,14 @@ export class PipelineManager {
     await this.store.init()
     const jobs = await this.store.list(50)
     for (const job of jobs) {
-      if (!isTerminalState(job.state)) {
-        await this.updateJob(job.id, (draft) => {
-          this.transition(draft, 'failed')
-          draft.error = terminalError('unknown', 'Job interrupted by app restart.')
-          draft.progress = { stage: 'failed', message: 'Interrupted on restart', percent: 0 }
-          this.log(draft, 'error', 'failed', 'Job interrupted by app restart.')
-        })
-      }
+      // Paused jobs are idle checkpoints; keep them so Resume still works after relaunch.
+      if (job.state === 'paused' || isTerminalState(job.state)) continue
+      await this.updateJob(job.id, (draft) => {
+        this.transition(draft, 'failed')
+        draft.error = terminalError('unknown', 'Job interrupted by app restart.')
+        draft.progress = { stage: 'failed', message: 'Interrupted on restart', percent: 0 }
+        this.log(draft, 'error', 'failed', 'Job interrupted by app restart.')
+      })
     }
     await this.store.cleanupOldArtifacts(20)
   }
@@ -519,16 +520,39 @@ export class PipelineManager {
     }
   }
 
+  private async withJobLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.jobWriteChain.get(jobId) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.jobWriteChain.set(
+      jobId,
+      previous.then(
+        () => current,
+        () => current,
+      ),
+    )
+    await previous.catch(() => undefined)
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+
   private async updateJob(
     jobId: string,
     mutator: (job: JobRecord) => void | Promise<void>,
   ): Promise<JobRecord> {
-    const current = await this.store.get(jobId)
-    if (!current) throw new Error(`Job ${jobId} not found`)
-    await mutator(current)
-    current.updatedAt = nowIso()
-    await this.store.save(current)
-    return current
+    return this.withJobLock(jobId, async () => {
+      const current = await this.store.get(jobId)
+      if (!current) throw new Error(`Job ${jobId} not found`)
+      await mutator(current)
+      current.updatedAt = nowIso()
+      await this.store.save(current)
+      return current
+    })
   }
 
   private async setProgress(jobId: string, progress: JobProgress): Promise<void> {
@@ -615,110 +639,132 @@ export class PipelineManager {
     })
     this.broadcastThrottled(jobId, 0)
 
-    if (await this.maybePause(jobId, 'probing')) return
+    let current = await this.store.get(jobId)
+    if (!current) return
 
-    await this.updateJob(jobId, (draft) => {
-      this.transition(draft, 'extracting')
-      draft.progress = { stage: 'extracting', message: 'Extracting frames…', percent: 12 }
-    })
-
-    if (await this.maybePause(jobId, 'extracting')) return
-
-    const refreshed = await this.store.get(jobId)
-    const fpsInterval = refreshed?.localFpsIntervalSec ?? 1
-    const cooldownSec = refreshed?.localCooldownSec ?? 2
-    const changeThreshold = refreshed?.localSmartChangeThreshold ?? 0.15
-
-    const rawFramesDir = this.store.getRawFramesDir(jobId)
-    let lastUi = 0
-    await extractFrames({
-      ffmpegPath,
-      videoPath: filePath,
-      outDir: rawFramesDir,
-      fpsIntervalSeconds: fpsInterval,
-      stage: 'extracting',
-      onLog: async (entry) => {
-        await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
-      },
-      onProgress: (t) => {
-        const now = Date.now()
-        if (now - lastUi < 200) return
-        lastUi = now
-        const d = durationSec && durationSec > 0 ? durationSec : null
-        const pct = d ? Math.round(12 + Math.min(55, (t / d) * 55)) : Math.min(65, 12 + Math.floor(t / 30))
-        const msg = d
-          ? `Extracting ${formatClock(t)} / ${formatClock(d)}`
-          : `Extracting ${formatClock(t)}`
-        void this.updateJob(jobId, (draft) => {
-          draft.progress = { stage: 'extracting', message: msg, percent: pct }
-        })
-        this.broadcastThrottled(jobId)
-      },
-      signal: controller.signal,
-    })
-
-    const rawFrames = await listFrameFiles(rawFramesDir)
-    if (rawFrames.length === 0) {
-      throw new Error('No frames were extracted.')
-    }
-
-    await this.updateJob(jobId, (draft) => {
-      this.transition(draft, 'filtering')
-      draft.progress = { stage: 'filtering', message: 'Filtering frames…', percent: 72 }
-    })
-    if (await this.maybePause(jobId, 'filtering')) return
-
-    const filtered = await filterFramesSmart(rawFrames, {
-      changeThreshold,
-      cooldownSeconds: cooldownSec,
-    })
-    const accepted = filtered.kept.filter((k) => k.accepted)
-    const finalFramesDir = this.store.getFramesDir(jobId)
-    const frames: FrameArtifact[] = []
-    for (const [i, item] of accepted.entries()) {
-      const name = `frame_${String(i + 1).padStart(6, '0')}.png`
-      const dst = path.join(finalFramesDir, name)
-      await fs.copyFile(item.file, dst)
-      frames.push({
-        name,
-        seconds: item.seconds,
-        path: dst,
-        changeRatio: item.changeRatio,
-        phash: item.phash,
+    if (current.state === 'probing') {
+      if (await this.maybePause(jobId, 'probing')) return
+      await this.updateJob(jobId, (draft) => {
+        this.transition(draft, 'extracting')
+        draft.progress = { stage: 'extracting', message: 'Extracting frames…', percent: 12 }
       })
     }
-    await this.updateJob(jobId, (draft) => {
-      draft.frames = frames
-      draft.skippedBlank = filtered.skippedBlank
-      draft.skippedDuplicate = filtered.skippedDuplicate + filtered.skippedLowChange
-      draft.progress = { stage: 'filtering', message: `Kept ${frames.length} frame(s)`, percent: 85 }
-      this.log(
-        draft,
-        'info',
-        'filtering',
-        `Filter accepted ${frames.length} frames, skipped blank=${filtered.skippedBlank}, duplicate=${filtered.skippedDuplicate}, lowChange=${filtered.skippedLowChange}.`,
-      )
-    })
 
-    await this.updateJob(jobId, (draft) => {
-      this.transition(draft, 'building_pdf')
-      draft.progress = { stage: 'building_pdf', message: 'Building PDF…', percent: 90 }
-    })
-    if (await this.maybePause(jobId, 'building_pdf')) return
+    current = await this.store.get(jobId)
+    if (!current) return
+    const fpsInterval = current.localFpsIntervalSec ?? 1
+    const cooldownSec = current.localCooldownSec ?? 2
+    const changeThreshold = current.localSmartChangeThreshold ?? 0.15
+    const rawFramesDir = this.store.getRawFramesDir(jobId)
 
-    const finalJob = await this.store.get(jobId)
-    if (!finalJob) return
-    const pdfPath = this.store.getPdfPath(jobId)
-    const label = finalJob.videoId ?? slug
-    await this.buildPdf(finalJob.frames, pdfPath, label)
-    await this.updateJob(jobId, (draft) => {
-      this.transition(draft, 'done')
-      draft.pdfPath = pdfPath
-      draft.framesDir = this.store.getFramesDir(jobId)
-      draft.modeUsed = 'mode_a'
-      draft.progress = { stage: 'done', message: 'Complete', percent: 100 }
-      this.log(draft, 'info', 'done', 'Pipeline completed successfully.')
-    })
+    if (current.state === 'extracting') {
+      if (await this.maybePause(jobId, 'extracting')) return
+
+      let lastUi = 0
+      await extractFrames({
+        ffmpegPath,
+        videoPath: filePath,
+        outDir: rawFramesDir,
+        fpsIntervalSeconds: fpsInterval,
+        stage: 'extracting',
+        onLog: async (entry) => {
+          await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
+        },
+        onProgress: (t) => {
+          const now = Date.now()
+          if (now - lastUi < 200) return
+          lastUi = now
+          const d = durationSec && durationSec > 0 ? durationSec : null
+          const pct = d ? Math.round(12 + Math.min(55, (t / d) * 55)) : Math.min(65, 12 + Math.floor(t / 30))
+          const msg = d
+            ? `Extracting ${formatClock(t)} / ${formatClock(d)}`
+            : `Extracting ${formatClock(t)}`
+          void this.updateJob(jobId, (draft) => {
+            if (draft.state !== 'extracting') return
+            draft.progress = { stage: 'extracting', message: msg, percent: pct }
+          })
+          this.broadcastThrottled(jobId)
+        },
+        signal: controller.signal,
+      })
+
+      const extracted = await listFrameFiles(rawFramesDir)
+      if (extracted.length === 0) {
+        throw new Error('No frames were extracted.')
+      }
+
+      await this.updateJob(jobId, (draft) => {
+        this.transition(draft, 'filtering')
+        draft.progress = { stage: 'filtering', message: 'Filtering frames…', percent: 72 }
+      })
+    }
+
+    current = await this.store.get(jobId)
+    if (!current) return
+    if (current.state === 'filtering') {
+      if (await this.maybePause(jobId, 'filtering')) return
+
+      const rawFrames = await listFrameFiles(rawFramesDir)
+      if (rawFrames.length === 0) {
+        throw new Error('No frames were extracted.')
+      }
+
+      const filtered = await filterFramesSmart(rawFrames, {
+        changeThreshold,
+        cooldownSeconds: cooldownSec,
+      })
+      const accepted = filtered.kept.filter((k) => k.accepted)
+      const finalFramesDir = this.store.getFramesDir(jobId)
+      const frames: FrameArtifact[] = []
+      for (const [i, item] of accepted.entries()) {
+        const name = `frame_${String(i + 1).padStart(6, '0')}.png`
+        const dst = path.join(finalFramesDir, name)
+        await fs.copyFile(item.file, dst)
+        frames.push({
+          name,
+          seconds: item.seconds,
+          path: dst,
+          changeRatio: item.changeRatio,
+          phash: item.phash,
+        })
+      }
+      await this.updateJob(jobId, (draft) => {
+        draft.frames = frames
+        draft.skippedBlank = filtered.skippedBlank
+        draft.skippedDuplicate = filtered.skippedDuplicate + filtered.skippedLowChange
+        draft.progress = { stage: 'filtering', message: `Kept ${frames.length} frame(s)`, percent: 85 }
+        this.log(
+          draft,
+          'info',
+          'filtering',
+          `Filter accepted ${frames.length} frames, skipped blank=${filtered.skippedBlank}, duplicate=${filtered.skippedDuplicate}, lowChange=${filtered.skippedLowChange}.`,
+        )
+      })
+
+      await this.updateJob(jobId, (draft) => {
+        this.transition(draft, 'building_pdf')
+        draft.progress = { stage: 'building_pdf', message: 'Building PDF…', percent: 90 }
+      })
+    }
+
+    current = await this.store.get(jobId)
+    if (!current) return
+    if (current.state === 'building_pdf') {
+      if (await this.maybePause(jobId, 'building_pdf')) return
+
+      const pdfPath = this.store.getPdfPath(jobId)
+      const label = current.videoId ?? slug
+      await this.buildPdf(current.frames, pdfPath, label)
+      await this.updateJob(jobId, (draft) => {
+        this.transition(draft, 'done')
+        draft.pdfPath = pdfPath
+        draft.framesDir = this.store.getFramesDir(jobId)
+        draft.modeUsed = 'mode_a'
+        draft.progress = { stage: 'done', message: 'Complete', percent: 100 }
+        this.log(draft, 'info', 'done', 'Pipeline completed successfully.')
+      })
+    }
+
     this.localPipelineRetried.delete(jobId)
     this.broadcastThrottled(jobId, 0)
   }
@@ -773,19 +819,21 @@ export class PipelineManager {
       const ready = await resolveRuntimeBinaries()
       if (!ready.binaries) {
         await this.updateJob(jobId, (draft) => {
-          const prev = draft.state
-          if (prev !== 'fallback_required') this.transition(draft, 'fallback_required')
-          draft.modeUsed = 'mode_b'
-          draft.fallbackRequired = true
-          draft.error = terminalError(
-            'binary_missing',
-            ready.health.filter((h) => !h.ok).map((h) => h.message).join(' '),
-          )
-          draft.progress = {
-            stage: 'fallback_required',
-            message: 'Missing binaries. Use capture fallback mode.',
-            percent: 100,
+          const missing = ready.health.filter((h) => !h.ok).map((h) => h.message).join(' ')
+          if (canTransition(draft.state, 'fallback_required')) {
+            this.transition(draft, 'fallback_required')
+            draft.modeUsed = 'mode_b'
+            draft.fallbackRequired = true
+            draft.progress = {
+              stage: 'fallback_required',
+              message: 'Missing binaries. Use capture fallback mode.',
+              percent: 100,
+            }
+          } else if (draft.state !== 'failed' && canTransition(draft.state, 'failed')) {
+            this.transition(draft, 'failed')
+            draft.progress = { stage: 'failed', message: 'ffmpeg missing', percent: 0 }
           }
+          draft.error = terminalError('binary_missing', missing)
           for (const item of ready.health) {
             this.log(draft, item.ok ? 'info' : 'error', 'probing', `${item.name}: ${item.message}`)
           }
@@ -793,152 +841,179 @@ export class PipelineManager {
         return
       }
 
-      if (await this.maybePause(jobId, 'probing')) return
       const binaries = ready.binaries
-
-      const probingJob = await this.store.get(jobId)
-      if (!probingJob || probingJob.request.kind !== 'remote') return
       const jobDir = this.store.getJobDir(jobId)
       await this.store.ensureJobDirs(jobId)
-      const metadataRaw = await probeUrl({
-        ytDlpPath: binaries.ytDlpPath,
-        url: probingJob.request.url,
-        cwd: jobDir,
-        stage: 'probing',
-        onLog: async (entry) => {
-          await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
-        },
-        signal: controller.signal,
-      })
-      const meta = JSON.parse(metadataRaw) as DumpJson
-      await fs.writeFile(this.store.getMetadataPath(jobId), metadataRaw, 'utf8')
-      await this.updateJob(jobId, (draft) => {
-        draft.videoId = meta.id
-        draft.title = meta.title
-        if (inferLive(meta)) {
-          this.transition(draft, 'fallback_required')
-          draft.modeUsed = 'mode_b'
-          draft.fallbackRequired = true
-          draft.error = terminalError(
-            'protected_content',
-            'Live or protected stream detected. Use capture fallback mode.',
-          )
-          draft.progress = {
-            stage: 'fallback_required',
-            message: 'Live/protected stream. Use capture fallback mode.',
-            percent: 100,
+
+      let remoteJob = await this.store.get(jobId)
+      if (!remoteJob || remoteJob.request.kind !== 'remote') return
+
+      if (remoteJob.state === 'probing') {
+        if (await this.maybePause(jobId, 'probing')) return
+        const metadataRaw = await probeUrl({
+          ytDlpPath: binaries.ytDlpPath,
+          url: remoteJob.request.url,
+          cwd: jobDir,
+          stage: 'probing',
+          onLog: async (entry) => {
+            await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
+          },
+          signal: controller.signal,
+        })
+        const meta = JSON.parse(metadataRaw) as DumpJson
+        await fs.writeFile(this.store.getMetadataPath(jobId), metadataRaw, 'utf8')
+        await this.updateJob(jobId, (draft) => {
+          draft.videoId = meta.id
+          draft.title = meta.title
+          if (inferLive(meta)) {
+            this.transition(draft, 'fallback_required')
+            draft.modeUsed = 'mode_b'
+            draft.fallbackRequired = true
+            draft.error = terminalError(
+              'protected_content',
+              'Live or protected stream detected. Use capture fallback mode.',
+            )
+            draft.progress = {
+              stage: 'fallback_required',
+              message: 'Live/protected stream. Use capture fallback mode.',
+              percent: 100,
+            }
+            this.log(draft, 'warn', 'probing', 'Live/protected stream detected.')
+          } else {
+            this.log(draft, 'info', 'probing', `Probe complete for ${meta.id ?? 'unknown video'}.`)
           }
-          this.log(draft, 'warn', 'probing', 'Live/protected stream detected.')
-        } else {
-          this.log(draft, 'info', 'probing', `Probe complete for ${meta.id ?? 'unknown video'}.`)
-        }
-      })
+        })
 
-      const afterProbe = await this.store.get(jobId)
-      if (!afterProbe || afterProbe.state === 'fallback_required') return
-      if (afterProbe.request.kind !== 'remote') return
+        remoteJob = await this.store.get(jobId)
+        if (!remoteJob || remoteJob.state === 'fallback_required') return
+        if (remoteJob.request.kind !== 'remote') return
 
-      await this.updateJob(jobId, (draft) => {
-        this.transition(draft, 'downloading')
-        draft.progress = { stage: 'downloading', message: 'Downloading video…', percent: 22 }
-      })
-      if (await this.maybePause(jobId, 'downloading')) return
-      const outputPattern = this.store.getDownloadedVideoPattern(jobId)
-      await downloadVideo({
-        ytDlpPath: binaries.ytDlpPath,
-        url: afterProbe.request.url,
-        outputPattern,
-        cwd: jobDir,
-        stage: 'downloading',
-        onLog: async (entry) => {
-          await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
-        },
-        signal: controller.signal,
-      })
-      const files = await fs.readdir(jobDir)
-      const videoName = files.find((f) => /^video\./.test(f) && !f.endsWith('.json'))
-      if (!videoName) throw new Error('Download finished but no media file was found.')
-      const videoPath = path.join(jobDir, videoName)
-      await this.updateJob(jobId, (draft) => {
-        draft.videoPath = videoPath
-        draft.modeUsed = 'mode_a'
-      })
-
-      await this.updateJob(jobId, (draft) => {
-        this.transition(draft, 'extracting')
-        draft.progress = { stage: 'extracting', message: 'Extracting frame samples…', percent: 45 }
-      })
-      if (await this.maybePause(jobId, 'extracting')) return
-      const rawFramesDir = this.store.getRawFramesDir(jobId)
-      await extractFrames({
-        ffmpegPath: binaries.ffmpegPath,
-        videoPath,
-        outDir: rawFramesDir,
-        fpsIntervalSeconds: 1,
-        stage: 'extracting',
-        onLog: async (entry) => {
-          await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
-        },
-        signal: controller.signal,
-      })
-      const rawFrames = await listFrameFiles(rawFramesDir)
-      if (rawFrames.length === 0) {
-        throw new Error('No frames were extracted. Try another video.')
-      }
-
-      await this.updateJob(jobId, (draft) => {
-        this.transition(draft, 'filtering')
-        draft.progress = { stage: 'filtering', message: 'Running smart frame filter…', percent: 68 }
-      })
-      if (await this.maybePause(jobId, 'filtering')) return
-      const filtered = await filterFramesSmart(rawFrames, {
-        changeThreshold: 0.15,
-        cooldownSeconds: 2,
-      })
-      const accepted = filtered.kept.filter((k) => k.accepted)
-      const finalFramesDir = this.store.getFramesDir(jobId)
-      const frames: FrameArtifact[] = []
-      for (const [i, item] of accepted.entries()) {
-        const name = `frame_${String(i + 1).padStart(6, '0')}.png`
-        const dst = path.join(finalFramesDir, name)
-        await fs.copyFile(item.file, dst)
-        frames.push({
-          name,
-          seconds: item.seconds,
-          path: dst,
-          changeRatio: item.changeRatio,
-          phash: item.phash,
+        await this.updateJob(jobId, (draft) => {
+          this.transition(draft, 'downloading')
+          draft.progress = { stage: 'downloading', message: 'Downloading video…', percent: 22 }
         })
       }
-      await this.updateJob(jobId, (draft) => {
-        draft.frames = frames
-        draft.skippedBlank = filtered.skippedBlank
-        draft.skippedDuplicate = filtered.skippedDuplicate + filtered.skippedLowChange
-        this.log(
-          draft,
-          'info',
-          'filtering',
-          `Filter accepted ${frames.length} frames, skipped blank=${filtered.skippedBlank}, duplicate=${filtered.skippedDuplicate}, lowChange=${filtered.skippedLowChange}.`,
-        )
-      })
 
-      await this.updateJob(jobId, (draft) => {
-        this.transition(draft, 'building_pdf')
-        draft.progress = { stage: 'building_pdf', message: 'Building backend PDF…', percent: 86 }
-      })
-      if (await this.maybePause(jobId, 'building_pdf')) return
-      const finalJob = await this.store.get(jobId)
-      if (!finalJob) return
-      const pdfPath = this.store.getPdfPath(jobId)
-      await this.buildPdf(finalJob.frames, pdfPath, finalJob.videoId ?? 'unknown-video')
-      await this.updateJob(jobId, (draft) => {
-        this.transition(draft, 'done')
-        draft.pdfPath = pdfPath
-        draft.framesDir = this.store.getFramesDir(jobId)
-        draft.modeUsed = 'mode_a'
-        draft.progress = { stage: 'done', message: 'Mode A complete', percent: 100 }
-        this.log(draft, 'info', 'done', 'Pipeline completed successfully.')
-      })
+      remoteJob = await this.store.get(jobId)
+      if (!remoteJob || remoteJob.request.kind !== 'remote') return
+      if (remoteJob.state === 'downloading') {
+        if (await this.maybePause(jobId, 'downloading')) return
+        const outputPattern = this.store.getDownloadedVideoPattern(jobId)
+        await downloadVideo({
+          ytDlpPath: binaries.ytDlpPath,
+          url: remoteJob.request.url,
+          outputPattern,
+          cwd: jobDir,
+          stage: 'downloading',
+          onLog: async (entry) => {
+            await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
+          },
+          signal: controller.signal,
+        })
+        const files = await fs.readdir(jobDir)
+        const videoName = files.find((f) => /^video\./.test(f) && !f.endsWith('.json'))
+        if (!videoName) throw new Error('Download finished but no media file was found.')
+        const videoPath = path.join(jobDir, videoName)
+        await this.updateJob(jobId, (draft) => {
+          draft.videoPath = videoPath
+          draft.modeUsed = 'mode_a'
+        })
+
+        await this.updateJob(jobId, (draft) => {
+          this.transition(draft, 'extracting')
+          draft.progress = { stage: 'extracting', message: 'Extracting frame samples…', percent: 45 }
+        })
+      }
+
+      remoteJob = await this.store.get(jobId)
+      if (!remoteJob) return
+      const rawFramesDir = this.store.getRawFramesDir(jobId)
+      if (remoteJob.state === 'extracting') {
+        if (await this.maybePause(jobId, 'extracting')) return
+        const videoPath = remoteJob.videoPath
+        if (!videoPath) throw new Error('Download finished but no media file was found.')
+        await extractFrames({
+          ffmpegPath: binaries.ffmpegPath,
+          videoPath,
+          outDir: rawFramesDir,
+          fpsIntervalSeconds: 1,
+          stage: 'extracting',
+          onLog: async (entry) => {
+            await this.updateJob(jobId, (draft) => this.log(draft, entry.level, entry.stage, entry.message))
+          },
+          signal: controller.signal,
+        })
+        const extracted = await listFrameFiles(rawFramesDir)
+        if (extracted.length === 0) {
+          throw new Error('No frames were extracted. Try another video.')
+        }
+
+        await this.updateJob(jobId, (draft) => {
+          this.transition(draft, 'filtering')
+          draft.progress = { stage: 'filtering', message: 'Running smart frame filter…', percent: 68 }
+        })
+      }
+
+      remoteJob = await this.store.get(jobId)
+      if (!remoteJob) return
+      if (remoteJob.state === 'filtering') {
+        if (await this.maybePause(jobId, 'filtering')) return
+        const rawFrames = await listFrameFiles(rawFramesDir)
+        if (rawFrames.length === 0) {
+          throw new Error('No frames were extracted. Try another video.')
+        }
+        const filtered = await filterFramesSmart(rawFrames, {
+          changeThreshold: 0.15,
+          cooldownSeconds: 2,
+        })
+        const accepted = filtered.kept.filter((k) => k.accepted)
+        const finalFramesDir = this.store.getFramesDir(jobId)
+        const frames: FrameArtifact[] = []
+        for (const [i, item] of accepted.entries()) {
+          const name = `frame_${String(i + 1).padStart(6, '0')}.png`
+          const dst = path.join(finalFramesDir, name)
+          await fs.copyFile(item.file, dst)
+          frames.push({
+            name,
+            seconds: item.seconds,
+            path: dst,
+            changeRatio: item.changeRatio,
+            phash: item.phash,
+          })
+        }
+        await this.updateJob(jobId, (draft) => {
+          draft.frames = frames
+          draft.skippedBlank = filtered.skippedBlank
+          draft.skippedDuplicate = filtered.skippedDuplicate + filtered.skippedLowChange
+          this.log(
+            draft,
+            'info',
+            'filtering',
+            `Filter accepted ${frames.length} frames, skipped blank=${filtered.skippedBlank}, duplicate=${filtered.skippedDuplicate}, lowChange=${filtered.skippedLowChange}.`,
+          )
+        })
+
+        await this.updateJob(jobId, (draft) => {
+          this.transition(draft, 'building_pdf')
+          draft.progress = { stage: 'building_pdf', message: 'Building backend PDF…', percent: 86 }
+        })
+      }
+
+      remoteJob = await this.store.get(jobId)
+      if (!remoteJob) return
+      if (remoteJob.state === 'building_pdf') {
+        if (await this.maybePause(jobId, 'building_pdf')) return
+        const pdfPath = this.store.getPdfPath(jobId)
+        await this.buildPdf(remoteJob.frames, pdfPath, remoteJob.videoId ?? 'unknown-video')
+        await this.updateJob(jobId, (draft) => {
+          this.transition(draft, 'done')
+          draft.pdfPath = pdfPath
+          draft.framesDir = this.store.getFramesDir(jobId)
+          draft.modeUsed = 'mode_a'
+          draft.progress = { stage: 'done', message: 'Mode A complete', percent: 100 }
+          this.log(draft, 'info', 'done', 'Pipeline completed successfully.')
+        })
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Processing failed.'
       if (msg === 'cancelled' || controller.signal.aborted) {
@@ -974,7 +1049,8 @@ export class PipelineManager {
         }
         const code = classifyError(msg)
         await this.updateJob(jobId, (draft) => {
-          const fallback = code === 'protected_content' || code === 'binary_missing'
+          const wantsFallback = code === 'protected_content' || code === 'binary_missing'
+          const fallback = wantsFallback && canTransition(draft.state, 'fallback_required')
           if (fallback) {
             if (draft.state !== 'fallback_required') this.transition(draft, 'fallback_required')
             draft.modeUsed = 'mode_b'
@@ -985,7 +1061,9 @@ export class PipelineManager {
               percent: 100,
             }
           } else {
-            if (draft.state !== 'failed') this.transition(draft, 'failed')
+            if (draft.state !== 'failed' && canTransition(draft.state, 'failed')) {
+              this.transition(draft, 'failed')
+            }
             draft.progress = { stage: 'failed', message: 'Failed', percent: 0 }
           }
           draft.error = terminalError(code, msg)
