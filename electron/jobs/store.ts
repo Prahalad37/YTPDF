@@ -346,8 +346,8 @@ export class JobStore {
         mcq_txt_path=excluded.mcq_txt_path,
         mcq_pdf_path=excluded.mcq_pdf_path,
         answer_key_pdf_path=excluded.answer_key_pdf_path,
-        revision_sheet_path=excluded.revision_sheet_path,
-        student_state_json=excluded.student_state_json
+        revision_sheet_path=excluded.revision_sheet_path
+        -- student_state_json is owned by patchStudentState so pipeline saves cannot clobber quiz progress
     `)
     this.replaceFramesDeleteStmt = db.prepare('DELETE FROM job_frames WHERE job_id = ?')
     this.insertFrameStmt = db.prepare(`
