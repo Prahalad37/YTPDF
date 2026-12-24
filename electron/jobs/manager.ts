@@ -10,6 +10,7 @@ import {
   resolveLocalCaptureForJob,
   type ExtractionPreset,
 } from './extractionPresets.js'
+import { toPdfWinAnsiText } from './pdfSafeText.js'
 import { JobStore } from './store.js'
 import { assertTransition, isTerminalState } from './state.js'
 import type {
@@ -1022,7 +1023,7 @@ export class PipelineManager {
     for (let p = 0; p < pages; p++) {
       const page = doc.addPage()
       const { width, height } = page.getSize()
-      page.drawText(`Video study — ${videoId}`, {
+      page.drawText(toPdfWinAnsiText(`Video study — ${videoId}`), {
         x: margin,
         y: height - margin,
         size: 10,
