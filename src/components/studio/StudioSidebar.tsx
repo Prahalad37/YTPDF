@@ -408,9 +408,9 @@ export function StudioSidebar(p: Props) {
                           <span className="text-[11px] text-zinc-500">Motion gate (0–1)</span>
                           <input
                             type="number"
-                            min={0.05}
+                            min={0.001}
                             max={0.5}
-                            step={0.01}
+                            step={0.001}
                             value={p.changeThresholdStr}
                             onChange={(e) => p.setChangeThresholdStr(e.target.value)}
                             disabled={startLocked}

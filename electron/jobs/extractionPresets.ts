@@ -7,10 +7,10 @@ export type ResolvedLocalCapture = {
 }
 
 const PRESETS: Record<ExtractionPreset, ResolvedLocalCapture> = {
-  fast_notes: { fpsIntervalSeconds: 3, cooldownSeconds: 2.5, changeThreshold: 0.22 },
-  mcq_hunter: { fpsIntervalSeconds: 0.5, cooldownSeconds: 1, changeThreshold: 0.1 },
-  full_lecture: { fpsIntervalSeconds: 1, cooldownSeconds: 2, changeThreshold: 0.15 },
-  exam_revision: { fpsIntervalSeconds: 2, cooldownSeconds: 2.5, changeThreshold: 0.18 },
+  fast_notes: { fpsIntervalSeconds: 3, cooldownSeconds: 2.5, changeThreshold: 0.006 },
+  mcq_hunter: { fpsIntervalSeconds: 0.5, cooldownSeconds: 1, changeThreshold: 0.003 },
+  full_lecture: { fpsIntervalSeconds: 1, cooldownSeconds: 2, changeThreshold: 0.004 },
+  exam_revision: { fpsIntervalSeconds: 2, cooldownSeconds: 2.5, changeThreshold: 0.005 },
 }
 
 export function normalizeExtractionPreset(value: string | undefined): ExtractionPreset {
