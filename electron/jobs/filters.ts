@@ -9,8 +9,10 @@ const BLANK_DARK_LUMA_STDDEV_MAX = 11
 const DUPLICATE_HASH_MAX_DISTANCE = 10
 const AHASH_SIZE = 8
 const CHANGE_DETECTION_SIZE = 64
-const DEFAULT_CHANGE_THRESHOLD = 0.15
+/** Slide-text changes typically move ~1% of ROI cells; 0.15 dropped entire lectures. */
+export const DEFAULT_CHANGE_THRESHOLD = 0.004
 const DEFAULT_COOLDOWN_SECONDS = 2
+const CHANGE_LUMA_DELTA = 12
 
 export type SmartFilterConfig = {
   changeThreshold?: number
@@ -27,15 +29,30 @@ function lumaAt(img: ImageLike, x: number, y: number): number {
   return 0.299 * r + 0.587 * g + 0.114 * b
 }
 
+function cellBounds(index: number, size: number, length: number): { start: number; end: number } {
+  const start = Math.floor((index * length) / size)
+  const end = Math.max(start + 1, Math.floor(((index + 1) * length) / size))
+  return { start, end: Math.min(length, end) }
+}
+
+/** Area-average downsample so thin slide text still affects hash / blank stats. */
 function downsampleLumas(img: ImageLike, size: number): number[] {
   const values: number[] = []
   if (img.width <= 0 || img.height <= 0) return values
 
   for (let y = 0; y < size; y++) {
+    const yr = cellBounds(y, size, img.height)
     for (let x = 0; x < size; x++) {
-      const sx = Math.min(img.width - 1, Math.floor((x * img.width) / size))
-      const sy = Math.min(img.height - 1, Math.floor((y * img.height) / size))
-      values.push(lumaAt(img, sx, sy))
+      const xr = cellBounds(x, size, img.width)
+      let sum = 0
+      let count = 0
+      for (let sy = yr.start; sy < yr.end; sy++) {
+        for (let sx = xr.start; sx < xr.end; sx++) {
+          sum += lumaAt(img, sx, sy)
+          count++
+        }
+      }
+      values.push(count > 0 ? sum / count : 0)
     }
   }
   return values
@@ -124,10 +141,18 @@ function downsampleRoiLuma(img: ImageLike, size: number): number[] {
   const rw = Math.max(1, roi.x1 - roi.x0)
   const rh = Math.max(1, roi.y1 - roi.y0)
   for (let y = 0; y < size; y++) {
+    const yr = cellBounds(y, size, rh)
     for (let x = 0; x < size; x++) {
-      const sx = Math.min(img.width - 1, roi.x0 + Math.floor((x * rw) / size))
-      const sy = Math.min(img.height - 1, roi.y0 + Math.floor((y * rh) / size))
-      values.push(lumaAt(img, sx, sy))
+      const xr = cellBounds(x, size, rw)
+      let sum = 0
+      let count = 0
+      for (let sy = yr.start; sy < yr.end; sy++) {
+        for (let sx = xr.start; sx < xr.end; sx++) {
+          sum += lumaAt(img, roi.x0 + sx, roi.y0 + sy)
+          count++
+        }
+      }
+      values.push(count > 0 ? sum / count : 0)
     }
   }
   return values
@@ -140,7 +165,7 @@ function changeRatio(curr: number[], prev: number[]): number {
   for (let i = 0; i < n; i++) {
     const c = curr[i] ?? 0
     const p = prev[i] ?? 0
-    if (Math.abs(c - p) >= 12) changed++
+    if (Math.abs(c - p) >= CHANGE_LUMA_DELTA) changed++
   }
   return changed / n
 }
@@ -226,7 +251,11 @@ export async function filterFramesSmart(
 
       const hash = averageHash64(img)
       const phash = hash.toString(16).padStart(16, '0')
-      const isDuplicate = lastHash !== null && hamming64(hash, lastHash) <= DUPLICATE_HASH_MAX_DISTANCE
+      const roi = downsampleRoiLuma(img, CHANGE_DETECTION_SIZE)
+      const delta = lastAcceptedRoi ? changeRatio(roi, lastAcceptedRoi) : 1
+      // Coarse aHash often matches across different lecture slides; require low pixel change too.
+      const hashClose = lastHash !== null && hamming64(hash, lastHash) <= DUPLICATE_HASH_MAX_DISTANCE
+      const isDuplicate = hashClose && delta < threshold
       if (isDuplicate) {
         skippedDuplicate++
         kept.push({
@@ -235,14 +264,12 @@ export async function filterFramesSmart(
           accepted: false,
           blank: false,
           duplicate: true,
-          changeRatio: 0,
+          changeRatio: delta,
           phash,
         })
         continue
       }
 
-      const roi = downsampleRoiLuma(img, CHANGE_DETECTION_SIZE)
-      const delta = lastAcceptedRoi ? changeRatio(roi, lastAcceptedRoi) : 1
       const inCooldown = sec - lastAcceptedSec < cooldownSeconds
       if (inCooldown || delta < threshold) {
         skippedLowChange++

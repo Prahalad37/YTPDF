@@ -46,7 +46,7 @@ export function useStudioApp() {
   const [error, setError] = useState<string | null>(null)
   const [sampleEverySec, setSampleEverySec] = useState('1')
   const [cooldownSecStr, setCooldownSecStr] = useState('2')
-  const [changeThresholdStr, setChangeThresholdStr] = useState('0.15')
+  const [changeThresholdStr, setChangeThresholdStr] = useState('0.004')
   const [ocrLanguageStr, setOcrLanguageStr] = useState('eng')
   const [pdfExports, setPdfExports] = useState<JobRecord[]>([])
   const [ocrBusy, setOcrBusy] = useState(false)

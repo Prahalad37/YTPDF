@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
 import { ffmpegInstallHint, resolveFfmpegOnly, resolveRuntimeBinaries, resolveTesseractPath } from './binaries.js'
-import { filterFramesSmart, listFrameFiles } from './filters.js'
+import { DEFAULT_CHANGE_THRESHOLD, filterFramesSmart, listFrameFiles } from './filters.js'
 import {
   normalizeExtractionPreset,
   resolveLocalCaptureForJob,
@@ -627,7 +627,7 @@ export class PipelineManager {
     const refreshed = await this.store.get(jobId)
     const fpsInterval = refreshed?.localFpsIntervalSec ?? 1
     const cooldownSec = refreshed?.localCooldownSec ?? 2
-    const changeThreshold = refreshed?.localSmartChangeThreshold ?? 0.15
+    const changeThreshold = refreshed?.localSmartChangeThreshold ?? DEFAULT_CHANGE_THRESHOLD
 
     const rawFramesDir = this.store.getRawFramesDir(jobId)
     let lastUi = 0
@@ -892,7 +892,7 @@ export class PipelineManager {
       })
       if (await this.maybePause(jobId, 'filtering')) return
       const filtered = await filterFramesSmart(rawFrames, {
-        changeThreshold: 0.15,
+        changeThreshold: DEFAULT_CHANGE_THRESHOLD,
         cooldownSeconds: 2,
       })
       const accepted = filtered.kept.filter((k) => k.accepted)
