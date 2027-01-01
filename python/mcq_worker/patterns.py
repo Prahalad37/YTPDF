@@ -27,9 +27,10 @@ STEM_LABEL = re.compile(
 )
 
 # (A) text / (a): text  OR  A. text with uppercase letter only — avoids "m. Quorum" OCR glitches.
+# Punctuation after the closing parenthesis is optional so the common "(A) Paris" form matches.
 OPTION_LINE = re.compile(
     r"^\s*(?:"
-    r"\(\s*([A-Ea-e])\s*\)\s*[).:]\s*(.+)"
+    r"\(\s*([A-Ea-e])\s*\)\s*[).:]?\s*(.+)"
     r"|"
     r"([A-E])\s*[).:]\s*(.+)"
     r")$",
@@ -303,13 +304,10 @@ def parse_mcq_blocks(lines: list[str], frame_name: str, frame_confidence: float)
 
         # Inline pattern: multiple (A)(B)(C)(D) on few lines
         if INLINE_OPT.search(raw) and raw.count("(") >= 2:
-            block = _parse_inline_options_block(lines, i, frame_name, frame_confidence)
+            block, consumed = _parse_inline_options_block(lines, i, frame_name, frame_confidence)
             if block:
                 out.append(block)
-                # Advance past consumed lines — conservative: skip until next blank or stem
-                i += 1
-                while i < n and lines[i].strip():
-                    i += 1
+                i += max(1, consumed)
                 continue
 
         m = STEM_LABEL.match(raw.strip())
@@ -324,6 +322,14 @@ def parse_mcq_blocks(lines: list[str], frame_name: str, frame_confidence: float)
                 stripped = line.strip()
                 if not stripped:
                     break
+                if INLINE_OPT.search(stripped) and stripped.count("(") >= 2:
+                    inline_opts = _extract_inline_options(stripped)
+                    if len(inline_opts) >= 2:
+                        opts.update(inline_opts)
+                        i += 1
+                        if len(opts) >= 4:
+                            break
+                        continue
                 om = OPTION_LINE.match(stripped)
                 if om:
                     key = (om.group(1) or om.group(3) or "").upper()
@@ -376,29 +382,80 @@ def _looks_like_mcq_blob(text: str) -> bool:
     return hits >= 3
 
 
+def _extract_inline_options(text: str) -> dict[str, str]:
+    opts: dict[str, str] = {}
+    for m in INLINE_OPT.finditer(text):
+        k = m.group(1).upper()
+        if k not in ("A", "B", "C", "D") or k in opts:
+            continue
+        start_pos = m.end()
+        next_m = INLINE_OPT.search(text, start_pos)
+        end_pos = next_m.start() if next_m else len(text)
+        val = text[start_pos:end_pos].strip()
+        if val:
+            opts[k] = val
+    return opts
+
+
+def _inline_stem_from_line(line: str) -> str:
+    m = INLINE_OPT.search(line)
+    if not m:
+        return line.strip()
+    return line[: m.start()].strip()
+
+
+def _previous_line_stem(lines: list[str], start: int) -> str:
+    if start <= 0:
+        return ""
+    prev = lines[start - 1].strip()
+    if not prev:
+        return ""
+    if OPTION_LINE.match(prev):
+        return ""
+    if INLINE_OPT.search(prev):
+        return ""
+    return prev
+
+
 def _parse_inline_options_block(
     lines: list[str],
     start: int,
     frame_name: str,
     frame_confidence: float,
-) -> QuestionDraft | None:
-    chunk = " ".join(lines[start : start + 4])
-    opts: dict[str, str] = {}
-    for m in INLINE_OPT.finditer(chunk):
-        k = m.group(1).upper()
-        if k not in ("A", "B", "C", "D"):
+) -> tuple[QuestionDraft | None, int]:
+    raw = lines[start]
+    stem = _inline_stem_from_line(raw) or _previous_line_stem(lines, start)
+    option_chunks = [raw]
+    opts = _extract_inline_options(raw)
+    consumed = 1
+    i = start + 1
+    n = len(lines)
+
+    while i < n and len(opts) < 4:
+        stripped = lines[i].strip()
+        if not stripped:
+            break
+        if STEM_START.match(stripped) or STEM_LABEL.match(stripped):
+            break
+        next_stem = _inline_stem_from_line(stripped) if INLINE_OPT.search(stripped) else ""
+        if next_stem:
+            break
+        if OPTION_LINE.match(stripped) or INLINE_OPT.search(stripped):
+            option_chunks.append(stripped)
+            opts = _extract_inline_options(" ".join(option_chunks))
+            consumed += 1
+            i += 1
             continue
-        start_pos = m.end()
-        next_m = INLINE_OPT.search(chunk, start_pos)
-        end_pos = next_m.start() if next_m else len(chunk)
-        val = chunk[start_pos:end_pos].strip()
-        if val:
-            opts[k] = val
+        break
+
     if len(opts) < 2:
-        return None
-    return {
-        "stem": "(inline options)",
-        "options": opts,
-        "source_frames": [frame_name],
-        "confidence": frame_confidence,
-    }
+        return None, 1
+    return (
+        {
+            "stem": stem,
+            "options": opts,
+            "source_frames": [frame_name],
+            "confidence": frame_confidence,
+        },
+        consumed,
+    )
