@@ -51,6 +51,10 @@ export function parseFfmpegTimeSeconds(chunk: string): number | null {
 
 export async function extractFrames(opts: ExtractOptions): Promise<void> {
   await new Promise<void>((resolve, reject) => {
+    if (opts.signal.aborted) {
+      reject(new Error('cancelled'))
+      return
+    }
     const vf = `scale='min(1920,iw)':-2,fps=1/${opts.fpsIntervalSeconds}`
     const child = spawn(
       opts.ffmpegPath,

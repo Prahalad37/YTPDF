@@ -140,6 +140,10 @@ function parseRawFrameFileIndex(filePath: string): number {
   return Number.isFinite(idx) && idx >= 1 ? idx : 1
 }
 
+function throwIfCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error('cancelled')
+}
+
 function isTransientPipelineError(message: string): boolean {
   const m = message.toLowerCase()
   return (
@@ -554,7 +558,9 @@ export class PipelineManager {
   }
 
   private async runLocalPipeline(jobId: string, controller: AbortController): Promise<void> {
+    throwIfCancelled(controller.signal)
     const ready = await resolveFfmpegOnly()
+    throwIfCancelled(controller.signal)
     if (!ready.ffmpegPath) {
       const detail = ready.health[0]?.message ?? ffmpegInstallHint()
       await this.updateJob(jobId, (draft) => {
@@ -575,6 +581,7 @@ export class PipelineManager {
       const st = await stat(filePath)
       if (!st.isFile()) throw new Error('Not a regular file.')
     } catch {
+      throwIfCancelled(controller.signal)
       await this.updateJob(jobId, (draft) => {
         if (draft.state !== 'failed') this.transition(draft, 'failed')
         draft.error = terminalError('path_permission', `Cannot read file: ${filePath}`)
@@ -586,6 +593,7 @@ export class PipelineManager {
     const ffmpegPath = ready.ffmpegPath!
     const ffprobePath = ffprobePathFromFfmpeg(ffmpegPath)
     const durationSec = await getVideoDurationSec(ffprobePath, filePath)
+    throwIfCancelled(controller.signal)
     const baseName = path.basename(filePath)
     const slug = path.basename(filePath, path.extname(filePath))
 
@@ -616,6 +624,7 @@ export class PipelineManager {
     this.broadcastThrottled(jobId, 0)
 
     if (await this.maybePause(jobId, 'probing')) return
+    throwIfCancelled(controller.signal)
 
     await this.updateJob(jobId, (draft) => {
       this.transition(draft, 'extracting')
@@ -623,6 +632,7 @@ export class PipelineManager {
     })
 
     if (await this.maybePause(jobId, 'extracting')) return
+    throwIfCancelled(controller.signal)
 
     const refreshed = await this.store.get(jobId)
     const fpsInterval = refreshed?.localFpsIntervalSec ?? 1
@@ -657,6 +667,7 @@ export class PipelineManager {
       signal: controller.signal,
     })
 
+    throwIfCancelled(controller.signal)
     const rawFrames = await listFrameFiles(rawFramesDir)
     if (rawFrames.length === 0) {
       throw new Error('No frames were extracted.')
@@ -667,11 +678,14 @@ export class PipelineManager {
       draft.progress = { stage: 'filtering', message: 'Filtering frames…', percent: 72 }
     })
     if (await this.maybePause(jobId, 'filtering')) return
+    throwIfCancelled(controller.signal)
 
     const filtered = await filterFramesSmart(rawFrames, {
       changeThreshold,
       cooldownSeconds: cooldownSec,
+      signal: controller.signal,
     })
+    throwIfCancelled(controller.signal)
     const accepted = filtered.kept.filter((k) => k.accepted)
     const finalFramesDir = this.store.getFramesDir(jobId)
     const frames: FrameArtifact[] = []
@@ -705,12 +719,14 @@ export class PipelineManager {
       draft.progress = { stage: 'building_pdf', message: 'Building PDF…', percent: 90 }
     })
     if (await this.maybePause(jobId, 'building_pdf')) return
+    throwIfCancelled(controller.signal)
 
     const finalJob = await this.store.get(jobId)
     if (!finalJob) return
     const pdfPath = this.store.getPdfPath(jobId)
     const label = finalJob.videoId ?? slug
-    await this.buildPdf(finalJob.frames, pdfPath, label)
+    await this.buildPdf(finalJob.frames, pdfPath, label, undefined, controller.signal)
+    throwIfCancelled(controller.signal)
     await this.updateJob(jobId, (draft) => {
       this.transition(draft, 'done')
       draft.pdfPath = pdfPath
@@ -770,7 +786,9 @@ export class PipelineManager {
         return
       }
 
+      throwIfCancelled(controller.signal)
       const ready = await resolveRuntimeBinaries()
+      throwIfCancelled(controller.signal)
       if (!ready.binaries) {
         await this.updateJob(jobId, (draft) => {
           const prev = draft.state
@@ -794,6 +812,7 @@ export class PipelineManager {
       }
 
       if (await this.maybePause(jobId, 'probing')) return
+      throwIfCancelled(controller.signal)
       const binaries = ready.binaries
 
       const probingJob = await this.store.get(jobId)
@@ -837,12 +856,14 @@ export class PipelineManager {
       const afterProbe = await this.store.get(jobId)
       if (!afterProbe || afterProbe.state === 'fallback_required') return
       if (afterProbe.request.kind !== 'remote') return
+      throwIfCancelled(controller.signal)
 
       await this.updateJob(jobId, (draft) => {
         this.transition(draft, 'downloading')
         draft.progress = { stage: 'downloading', message: 'Downloading video…', percent: 22 }
       })
       if (await this.maybePause(jobId, 'downloading')) return
+      throwIfCancelled(controller.signal)
       const outputPattern = this.store.getDownloadedVideoPattern(jobId)
       await downloadVideo({
         ytDlpPath: binaries.ytDlpPath,
@@ -863,12 +884,14 @@ export class PipelineManager {
         draft.videoPath = videoPath
         draft.modeUsed = 'mode_a'
       })
+      throwIfCancelled(controller.signal)
 
       await this.updateJob(jobId, (draft) => {
         this.transition(draft, 'extracting')
         draft.progress = { stage: 'extracting', message: 'Extracting frame samples…', percent: 45 }
       })
       if (await this.maybePause(jobId, 'extracting')) return
+      throwIfCancelled(controller.signal)
       const rawFramesDir = this.store.getRawFramesDir(jobId)
       await extractFrames({
         ffmpegPath: binaries.ffmpegPath,
@@ -881,6 +904,7 @@ export class PipelineManager {
         },
         signal: controller.signal,
       })
+      throwIfCancelled(controller.signal)
       const rawFrames = await listFrameFiles(rawFramesDir)
       if (rawFrames.length === 0) {
         throw new Error('No frames were extracted. Try another video.')
@@ -891,10 +915,13 @@ export class PipelineManager {
         draft.progress = { stage: 'filtering', message: 'Running smart frame filter…', percent: 68 }
       })
       if (await this.maybePause(jobId, 'filtering')) return
+      throwIfCancelled(controller.signal)
       const filtered = await filterFramesSmart(rawFrames, {
         changeThreshold: 0.15,
         cooldownSeconds: 2,
+        signal: controller.signal,
       })
+      throwIfCancelled(controller.signal)
       const accepted = filtered.kept.filter((k) => k.accepted)
       const finalFramesDir = this.store.getFramesDir(jobId)
       const frames: FrameArtifact[] = []
@@ -927,10 +954,18 @@ export class PipelineManager {
         draft.progress = { stage: 'building_pdf', message: 'Building backend PDF…', percent: 86 }
       })
       if (await this.maybePause(jobId, 'building_pdf')) return
+      throwIfCancelled(controller.signal)
       const finalJob = await this.store.get(jobId)
       if (!finalJob) return
       const pdfPath = this.store.getPdfPath(jobId)
-      await this.buildPdf(finalJob.frames, pdfPath, finalJob.videoId ?? 'unknown-video')
+      await this.buildPdf(
+        finalJob.frames,
+        pdfPath,
+        finalJob.videoId ?? 'unknown-video',
+        undefined,
+        controller.signal,
+      )
+      throwIfCancelled(controller.signal)
       await this.updateJob(jobId, (draft) => {
         this.transition(draft, 'done')
         draft.pdfPath = pdfPath
@@ -1005,7 +1040,9 @@ export class PipelineManager {
     outPath: string,
     videoId: string,
     progressJobId?: string,
+    signal?: AbortSignal,
   ): Promise<void> {
+    throwIfCancelled(signal)
     const doc = await PDFDocument.create()
     const body = await doc.embedFont(StandardFonts.Helvetica)
     const bold = await doc.embedFont(StandardFonts.HelveticaBold)
@@ -1020,6 +1057,7 @@ export class PipelineManager {
     }
 
     for (let p = 0; p < pages; p++) {
+      if (signal) throwIfCancelled(signal)
       const page = doc.addPage()
       const { width, height } = page.getSize()
       page.drawText(`Video study — ${videoId}`, {
@@ -1078,6 +1116,7 @@ export class PipelineManager {
       this.broadcastThrottled(progressJobId, 0)
     }
     await yieldEventLoop()
+    if (signal) throwIfCancelled(signal)
     const bytes = await doc.save()
     await fs.writeFile(outPath, bytes)
   }
