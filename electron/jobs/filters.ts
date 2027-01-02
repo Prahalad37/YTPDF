@@ -15,6 +15,11 @@ const DEFAULT_COOLDOWN_SECONDS = 2
 export type SmartFilterConfig = {
   changeThreshold?: number
   cooldownSeconds?: number
+  signal?: AbortSignal
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error('cancelled')
 }
 
 type ImageLike = { width: number; height: number; data: Buffer }
@@ -197,6 +202,7 @@ export async function filterFramesSmart(
 ): Promise<SmartFilterResult> {
   const threshold = config.changeThreshold ?? DEFAULT_CHANGE_THRESHOLD
   const cooldownSeconds = config.cooldownSeconds ?? DEFAULT_COOLDOWN_SECONDS
+  const signal = config.signal
 
   const kept: SmartFrameDecision[] = []
   let skippedBlank = 0
@@ -207,6 +213,7 @@ export async function filterFramesSmart(
   let lastAcceptedSec = -Infinity
 
   for (const file of frameFiles) {
+    throwIfAborted(signal)
     const sec = parseFrameSeconds(file)
     try {
       const img = await decodePng(file)

@@ -38,6 +38,10 @@ function runCommand(
   signal: AbortSignal,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('cancelled'))
+      return
+    }
     const child = spawn(cmd, args, { cwd, env: process.env })
     let out = ''
     let err = ''
